@@ -1,8 +1,8 @@
-# Convinced Widget SDK 0.1.8
+# Convinced Widget SDK 0.1.9
 
 A headless browser SDK for adding one Convinced agent to any website. The host application owns the UI. Convinced owns the signed session, server-agent conversation, knowledge, prompts, and provider credentials.
 
-Version 0.1.8 uses one conversation for text and speech:
+The SDK shares one conversation across text and speech.
 
 - The Convinced server agent produces grounded answers, Markdown, media directives, and tool decisions.
 - `gpt-live-1` is an optional full-duplex speech input/output layer.
@@ -12,6 +12,10 @@ Version 0.1.8 uses one conversation for text and speech:
 - One `ClientToolRegistry` powers chat, speech, slides, forms, page actions, and WebMCP.
 
 No OpenAI key or provider configuration belongs in browser code. A browser receives only public organization/deployment identifiers and a short-lived signed session capability.
+
+## New in 0.1.9
+
+The SDK sends recent messages within the chat history limits while client state retains the complete transcript. If a response stream closes before `[DONE]`, `sendMessage()` rejects with `incomplete_stream` and any partial answer remains in client state.
 
 ## New in 0.1.8
 
@@ -24,7 +28,7 @@ In browsers, the SDK captures a bounded public snapshot of the current `<main>` 
 ## Install
 
 ```bash
-npm install --save-exact @convinced/widget-sdk@0.1.8
+npm install --save-exact @convinced/widget-sdk@0.1.9
 ```
 
 ## Headless quickstart

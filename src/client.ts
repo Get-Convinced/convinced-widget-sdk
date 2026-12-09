@@ -991,10 +991,8 @@ export class ConvincedClient {
     for (const live of this.sessionLives) {
       if (live.state.status === 'connected') live.flushNativeContext()
     }
-    const history = options.history ?? this.stateValue.messages
-      .slice(-MAX_WIDGET_CHAT_HISTORY_MESSAGES)
-      .map(toHistoryMessage)
-    validateChatHistory(history)
+    const history = options.history ?? buildChatHistory(this.stateValue.messages)
+    if (options.history != null) validateChatHistory(history)
     const userMessage = createMessage('user', trimmed)
     const assistantMessage = createMessage('assistant', '')
     this.appendMessage(userMessage)
@@ -1093,9 +1091,13 @@ export class ConvincedClient {
 
         const pendingCalls: Array<{ turnId: string; call: ClientToolCall }> = []
         let pause: SseClientToolPauseEvent | null = null
+        let streamComplete = false
 
         for await (const event of iterateSse(response, controller.signal)) {
-          if (event === SSE_DONE) break
+          if (event === SSE_DONE) {
+            streamComplete = true
+            break
+          }
           this.events.emit('raw_event', event)
 
           if (isClientToolCallEvent(event)) {
@@ -1163,6 +1165,9 @@ export class ConvincedClient {
           }
         }
         throwIfAborted(controller.signal)
+        if (!streamComplete) {
+          throw new ConvincedSdkError('incomplete_stream', 'The chat stream ended before its completion marker.')
+        }
 
         if (!pause) break
         if (!pause.capability) {
@@ -1389,7 +1394,7 @@ export class ConvincedClient {
     const headers = new Headers(init.headers)
     if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
     if (this.widgetToken) headers.set('x-widget-token', this.widgetToken)
-    headers.set('x-convinced-sdk-version', '0.1.8')
+    headers.set('x-convinced-sdk-version', '0.1.9')
     return this.fetchImpl(`${this.apiBase}${path}`, { ...init, headers })
   }
 
@@ -1680,10 +1685,6 @@ export function forgetBrowserVisitorKey(orgSlug: string): void {
 
 function legacyManagedVisitorStorageKey(orgSlug: string): string {
   return `convinced-visitor-${orgSlug}`
-}
-
-function toHistoryMessage(message: ChatMessage): ChatHistoryMessage {
-  return { role: message.role, content: message.text }
 }
 
 export function resolveWidgetSessionAttribution(
@@ -2117,6 +2118,21 @@ function raceWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T>
       },
     )
   })
+}
+
+function buildChatHistory(messages: ChatMessage[]): ChatHistoryMessage[] {
+  const encoder = new TextEncoder()
+  const buffer = new Uint8Array(MAX_WIDGET_CHAT_HISTORY_MESSAGE_BYTES)
+  const history: ChatHistoryMessage[] = []
+  let remainingBytes = MAX_WIDGET_CHAT_HISTORY_BYTES
+  for (const { role, text } of messages.slice(-MAX_WIDGET_CHAT_HISTORY_MESSAGES).reverse()) {
+    // encodeInto reports how many UTF-16 units fit without splitting a code point.
+    const { read, written } = encoder.encodeInto(text, buffer)
+    if (written > remainingBytes) break
+    history.push({ role, content: text.slice(0, read) })
+    remainingBytes -= written
+  }
+  return history.reverse()
 }
 
 function validateChatHistory(history: ChatHistoryMessage[]): void {
