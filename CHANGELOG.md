@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.9
+
+- Keep automatic follow-up history within the chat message and byte limits. Preserve recent context on UTF-8 boundaries and keep the complete transcript in client state. Caller-supplied history is still validated against the same limits.
+- Report `incomplete_stream` when a chat response closes without its completion marker. Keep any partial answer in client state and wait for a completed response before executing host tool calls or emitting a completed assistant message.
+
 ## 0.1.8
 
 - Capture bounded, semantic public `<main>` snapshots at session start and on chat turns. Prioritize visible content; update Live context on meaningful page, scroll, and resize changes. Exclude private, hidden, interactive, and widget content, suppress snapshots for unsafe URL paths, and omit unsafe links. A compatible backend can use current-page evidence before looking up deeper knowledge.

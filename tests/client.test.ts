@@ -4,7 +4,12 @@ import {
   ConvincedClient,
   ConvincedSdkError,
   HOST_TOOL_PROTOCOL_VERSION,
+  MAX_WIDGET_CHAT_HISTORY_BYTES,
+  MAX_WIDGET_CHAT_HISTORY_MESSAGES,
+  MAX_WIDGET_CHAT_HISTORY_MESSAGE_BYTES,
+  MAX_WIDGET_CHAT_MESSAGE_BYTES,
   MAX_WIDGET_CHAT_REQUEST_BYTES,
+  type ChatHistoryMessage,
   type ClientTool,
   type JsonObject,
 } from '../src'
@@ -63,6 +68,52 @@ describe('ConvincedClient transport', () => {
     expect(bodies[0]).not.toHaveProperty('clientTools')
     expect(bodies[0]).not.toHaveProperty('clientTurnId')
     expect(events).toEqual(['user:Hello', 'assistant:Hello from Convinced.'])
+  })
+
+  test('bounds long messages in automatic history at UTF-8 boundaries and preserves the transcript', async () => {
+    const userText = 'u' + '🚚'.repeat((MAX_WIDGET_CHAT_MESSAGE_BYTES - 4) / 4) + 'end'
+    const assistantText = 'a'.repeat(MAX_WIDGET_CHAT_HISTORY_MESSAGE_BYTES - 1) + '📦 more details'
+    const bodies: JsonObject[] = []
+    const client = await sessionClient(async (_url, init) => {
+      bodies.push(await requestBody(init))
+      return sse([{ delta: bodies.length === 1 ? assistantText : 'Follow-up answered.' }])
+    })
+
+    await client.sendMessage(userText)
+    const answer = await client.sendMessage('What about dock scheduling?')
+
+    expect(bodies[0]?.message).toBe(userText)
+    expect(bodies[1]?.history).toEqual([
+      { role: 'user', content: 'u' + '🚚'.repeat(Math.floor((MAX_WIDGET_CHAT_HISTORY_MESSAGE_BYTES - 1) / 4)) },
+      { role: 'assistant', content: 'a'.repeat(MAX_WIDGET_CHAT_HISTORY_MESSAGE_BYTES - 1) },
+    ])
+    expect(client.state.messages.slice(0, 2).map(message => message.text)).toEqual([userText, assistantText])
+    expect(answer.text).toBe('Follow-up answered.')
+  })
+
+  test.each([
+    { name: 'total bytes', exchanges: 7, messageBytes: MAX_WIDGET_CHAT_HISTORY_MESSAGE_BYTES },
+    { name: 'message count', exchanges: 11, messageBytes: 32 },
+  ])('keeps the newest messages in chronological order under the $name limit', async ({ exchanges, messageBytes }) => {
+    const prior = Array.from({ length: exchanges * 2 }, (_, index) => ({
+      role: index % 2 === 0 ? 'user' : 'assistant',
+      content: String(index).padEnd(messageBytes, 'x'),
+    } satisfies ChatHistoryMessage))
+    const bodies: JsonObject[] = []
+    const client = await sessionClient(async (_url, init) => {
+      bodies.push(await requestBody(init))
+      return sse([{ delta: prior[bodies.length * 2 - 1]?.content ?? 'Follow-up answered.' }])
+    })
+
+    for (const message of prior) {
+      if (message.role === 'user') await client.sendMessage(message.content)
+    }
+    await client.sendMessage('Follow up')
+
+    const kept = Math.min(MAX_WIDGET_CHAT_HISTORY_MESSAGES, Math.floor(MAX_WIDGET_CHAT_HISTORY_BYTES / messageBytes))
+    expect(bodies.at(-1)?.history).toEqual(prior.slice(-kept))
+    expect(client.state.messages.slice(0, prior.length).map(message => message.text))
+      .toEqual(prior.map(message => message.content))
   })
 
   test('keeps the backend voice briefing separate from visible chat text', async () => {
@@ -166,6 +217,49 @@ describe('ConvincedClient transport', () => {
       'capability_session_123',
     ])
     expect(response.text).toContain('two products')
+  })
+
+  test('does not execute host tools when the pause stream closes before the completion marker', async () => {
+    let toolCalls = 0
+    const registry = new ClientToolRegistry([
+      tool('host_read_cart', async () => {
+        toolCalls += 1
+        return { count: 2 }
+      }),
+    ])
+    let chatRequests = 0
+    const client = await sessionClient(async (_url, init) => {
+      chatRequests += 1
+      const body = await requestBody(init)
+      if (body.resumeClientTurn) return sse([{ delta: 'The tool ran.' }])
+      const turnId = String(body.clientTurnId)
+      return sse([
+        toolCall(turnId, 'call_1', 'host_read_cart', {}),
+        { type: 'client_tool_pause', turnId, capability: 'signed-capability-1' },
+      ], false)
+    }, registry)
+
+    await expect(client.sendMessage('What is in my cart?')).rejects.toMatchObject({ code: 'incomplete_stream' })
+    expect(toolCalls).toBe(0)
+    expect(chatRequests).toBe(1)
+  })
+
+  test('requires a completion marker from the resumed stream after a completed pause', async () => {
+    const registry = new ClientToolRegistry([
+      tool('host_read_cart', async () => ({ count: 2 })),
+    ])
+    const client = await sessionClient(async (_url, init) => {
+      const body = await requestBody(init)
+      if (body.resumeClientTurn) return sse([{ delta: 'Partial cart result' }], false)
+      const turnId = String(body.clientTurnId)
+      return sse([
+        toolCall(turnId, 'call_1', 'host_read_cart', {}),
+        { type: 'client_tool_pause', turnId, capability: 'signed-capability-1' },
+      ])
+    }, registry)
+
+    await expect(client.sendMessage('What is in my cart?')).rejects.toMatchObject({ code: 'incomplete_stream' })
+    expect(client.state.messages.at(-1)?.text).toBe('Partial cart result')
   })
 
   test('protocol-owned request fields cannot be overwritten by chat context', async () => {
@@ -539,6 +633,53 @@ describe('ConvincedClient transport', () => {
     await expect(activeTurn).rejects.toMatchObject({ code: 'turn_cancelled' })
     expect(completedAssistantMessages).toEqual([])
     expect(client.state.messages.at(-1)?.text).toBe('Partial')
+  })
+
+  test('reports premature EOF and keeps partial text without emitting a completed answer', async () => {
+    let attempts = 0
+    const client = await sessionClient(async () => {
+      attempts += 1
+      if (attempts === 1) return sse([{ delta: 'Partial' }, { type: 'activity_complete', status: 'done' }], false)
+      return sse([{ delta: 'Answered.' }])
+    })
+    const completedAssistantMessages: string[] = []
+    client.on('message', (message) => {
+      if (message.role === 'assistant') completedAssistantMessages.push(message.text)
+    })
+
+    await expect(client.sendMessage('Start')).rejects.toMatchObject({ code: 'incomplete_stream' })
+    expect(completedAssistantMessages).toEqual([])
+    expect(client.state.messages.at(-1)?.text).toBe('Partial')
+    expect(client.state.status).toBe('error')
+
+    expect((await client.sendMessage('Try again')).text).toBe('Answered.')
+    expect(completedAssistantMessages).toEqual(['Answered.'])
+  })
+
+  test('rejects an empty stream without creating an assistant message', async () => {
+    const client = await sessionClient(async () => sse([], false))
+
+    await expect(client.sendMessage('Start')).rejects.toMatchObject({ code: 'incomplete_stream' })
+    expect(client.state.messages.map(message => message.role)).toEqual(['user'])
+  })
+
+  test('accepts an explicit completion marker at EOF without a trailing line break', async () => {
+    const client = await sessionClient(async () => new Response('data: {"delta":"Complete."}\n\ndata: [DONE]', {
+      headers: { 'Content-Type': 'text/event-stream' },
+    }))
+
+    expect((await client.sendMessage('Start')).text).toBe('Complete.')
+  })
+
+  test('preserves the server error when it closes the stream without a completion marker', async () => {
+    const client = await sessionClient(async () => sse([
+      { error: 'The answer failed.', code: 'widget_answer_failed' },
+    ], false))
+
+    await expect(client.sendMessage('Start')).rejects.toMatchObject({
+      code: 'widget_answer_failed',
+      message: 'The answer failed.',
+    })
   })
 
   test('removes the pending assistant when HTTP fails before a delta', async () => {
@@ -1550,8 +1691,9 @@ function toolCall(
   }
 }
 
-function sse(events: unknown[]): Response {
-  const body = `${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('')}data: [DONE]\n\n`
+function sse(events: unknown[], complete = true): Response {
+  const body = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('') +
+    (complete ? 'data: [DONE]\n\n' : '')
   return new Response(body, {
     headers: { 'Content-Type': 'text/event-stream' },
   })
